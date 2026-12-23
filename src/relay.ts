@@ -1,6 +1,7 @@
 // Relay discovery: a desktop host whose projects live on relayed runtimes (e.g. WSL distros)
 // lists no workspaces through the host API, while the `orca` CLI sees them all. The pure parts
 // (shape mapping and path translation) live here so they can be tested without a host or a CLI.
+import { execFile } from 'node:child_process'
 
 /** The workspace shape `checkouts` and `workspaces` consume, from either source. */
 export type RelayWorkspace = {
@@ -55,6 +56,22 @@ export const cliCandidates = (platform: string, execPath: string, pathEnv = ''):
     candidates.push(file)
   }
   return candidates
+}
+
+/**
+ * The realpath of a mapped UNC folder, resolved on the WSL side. The Windows 9P bridge surfaces
+ * Linux directory symlinks as reparse points it does not follow, so a folder that is a symlink
+ * inside its repo (e.g. a localstore-managed `docs/todos`) is invisible through the share path
+ * that maps the repo. Ask WSL for the real path and re-map it; idempotent, and any failure
+ * keeps the original path.
+ */
+export const relayReal = async (path: string): Promise<string> => {
+  const m = path.match(/^\\\\wsl\.localhost\\([^\\]+)\\(.*)$/)
+  if (!m) return path
+  const posix = '/' + m[2].replaceAll('\\', '/')
+  const real = await new Promise<string>((resolve) => execFile('wsl.exe', ['-d', m[1], '--exec', 'realpath', posix],
+    { timeout: 10_000, windowsHide: true }, (error, stdout) => resolve(error ? '' : stdout.trim())))
+  return real.startsWith('/') ? `\\\\wsl.localhost\\${m[1]}\\${real.slice(1).replaceAll('/', '\\')}` : path
 }
 
 /**

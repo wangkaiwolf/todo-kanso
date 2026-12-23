@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { cliCandidates, psToWorkspaces, toFsPath, wslDistro } from './relay'
+import { cliCandidates, psToWorkspaces, relayReal, toFsPath, wslDistro } from './relay'
 
 test('wslDistro reads the distro of a wsl env id and nothing else', () => {
   assert.equal(wslDistro('wsl:ubuntu'), 'ubuntu')
@@ -20,6 +20,11 @@ test('cliCandidates prefers the CLI bundled with the running app, then PATH fold
   // PATH duplicates collapse, relative entries are skipped, and the bundled CLI is not listed twice.
   assert.deepEqual(win.slice(1), ['C:\\tools\\orca.exe'])
   assert.deepEqual(cliCandidates('linux', '/usr/bin/orca', ''), ['/Applications/Orca.app/Contents/Resources/bin/orca', 'orca'])
+})
+
+test('relayReal passes through anything not on a WSL share', async () => {
+  assert.equal(await relayReal('C:\\repo\\todos'), 'C:\\repo\\todos')
+  assert.equal(await relayReal('/home/u/repo/todos'), '/home/u/repo/todos')
 })
 
 test('psToWorkspaces keeps git rows that name a repo, display name first', () => {
