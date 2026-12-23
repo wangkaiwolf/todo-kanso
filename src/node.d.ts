@@ -16,3 +16,14 @@ declare module 'node:fs/promises' {
 declare module 'node:os' {
   export function tmpdir(): string
 }
+
+declare module 'node:child_process' {
+  export function execFile(
+    file: string,
+    args: readonly string[],
+    options: { timeout?: number; maxBuffer?: number; windowsHide?: boolean },
+    callback: (error: (Error & { code?: string | number }) | null, stdout: string, stderr: string) => void
+  ): void
+}
+
+declare const process: { platform: string; execPath: string; env: Record<string, string | undefined> }

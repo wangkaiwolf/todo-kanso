@@ -106,8 +106,67 @@ import {
 } from './todofile'
 import { kebabName, parseTodoTxt } from './todotxt'
 import { readChunked, writeChunked } from './store'
+import { execFile } from 'node:child_process'
+import { cliCandidates, psToWorkspaces, type PsWorktree, type RelayWorkspace } from './relay'
 
 export const STATUS_ITEM = 'open-count'
+
+/**
+ * The `orca` CLI, used only by relay discovery below. A plugin worker's PATH usually lacks the
+ * CLI, so the first candidate that answers `--version` is remembered. Tests replace `cli.run`.
+ */
+let cliPath: string | null | undefined
+const findCli = (): Promise<string | null> =>
+  new Promise((resolve) => {
+    const list = cliCandidates(process.platform, process.execPath, process.env.PATH ?? '')
+    const tryOne = (i: number): void => {
+      if (i >= list.length) return resolve(null)
+      execFile(list[i], ['--version'], { timeout: 10_000, windowsHide: true }, (error) => (error ? tryOne(i + 1) : resolve(list[i])))
+    }
+    tryOne(0)
+  })
+
+export const cli = {
+  run: async (args: readonly string[]): Promise<unknown> => {
+    if (cliPath === undefined) cliPath = await findCli()
+    const file = cliPath
+    if (!file) return null
+    return new Promise((resolve) => execFile(file, [...args, '--json'],
+      { timeout: 15_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
+      (error, stdout) => {
+        if (error) return resolve(null)
+        try {
+          resolve(JSON.parse(stdout)?.result ?? null)
+        } catch {
+          resolve(null)
+        }
+      }))
+  }
+}
+
+let relayCache: { at: number; rows: RelayWorkspace[] } | null = null
+/** Drops the relay listing so the next look asks the CLI again (tests and environment changes). */
+export const resetRelayCache = (): void => {
+  relayCache = null
+}
+
+/**
+ * Workspaces on relayed runtimes: `environment list`, then `worktree ps --environment <id>` for
+ * each, mapped through `psToWorkspaces`. Cached for a minute; the host API is the fast path and
+ * this only runs when it lists nothing.
+ */
+export const relayWorkspaces = async (): Promise<RelayWorkspace[]> => {
+  if (relayCache && Date.now() - relayCache.at < 60_000) return relayCache.rows
+  const rows: RelayWorkspace[] = []
+  const envs = (await cli.run(['environment', 'list'])) as { environments?: { id?: string }[] } | null
+  for (const env of envs?.environments ?? []) {
+    if (!env?.id) continue
+    const ps = (await cli.run(['worktree', 'ps', '--environment', env.id, '--limit', '2000'])) as { worktrees?: PsWorktree[] } | null
+    rows.push(...psToWorkspaces(ps?.worktrees ?? [], env.id, process.platform))
+  }
+  relayCache = { at: Date.now(), rows }
+  return rows
+}
 const PASTE_CHUNK = 4000
 /** Storage key of each imported todo.txt's content hash, by absolute path. */
 const IMPORTED_KEY = 'folders.imported'
@@ -378,8 +437,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** The repo named like `name`, when one is open in Orca: a renamed project keeps the folder it was guessed. */
   const repoNamed = async (name: string): Promise<string | null> => {
-    const list = await orca.host.call('workspace.list').catch(() => null)
-    return list?.workspaces.find((w) => w.project?.toLowerCase() === name.toLowerCase())?.project ?? null
+    const rows = await openWorkspaces().catch(() => null)
+    return rows?.find((w) => w.project?.toLowerCase() === name.toLowerCase())?.project ?? null
   }
 
   /** The repo a folder request means: `repo` in `input`, else the project's linked repo, else the repo named like it. */
@@ -748,9 +807,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   const workspaces = async (): Promise<{ id: string; name: string; branch: string | null; project: string | null }[]> => {
-    const { workspaces } = await host('list workspaces', orca.host.call('workspace.list'))
+    const rows = await openWorkspaces()
     // A worktree's own name is its branch; its project names it apart from the project's other worktrees.
-    return workspaces.map((w) => ({ id: w.id, name: w.project ?? w.name, branch: w.branch, project: w.project ?? null }))
+    return rows.map((w) => ({ id: w.id, name: w.project ?? w.name, branch: w.branch, project: w.project ?? null }))
   }
 
   const todoOf = async (id: string): Promise<Todo> => {
@@ -1006,9 +1065,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   const baseName = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
 
   /** Local checkouts of the repos open in Orca; a repo's main checkout is marked. */
-  const checkouts = async (): Promise<Checkout[]> => {
+  /**
+   * Workspace rows for the folder features: the host's own list, or — when it lists none, the case
+   * on a Windows desktop whose projects live on relayed runtimes — the CLI's relay view.
+   */
+  const openWorkspaces = async (): Promise<(HostResult<'workspace.list'>['workspaces'][number] | RelayWorkspace)[]> => {
     const { workspaces } = await host('list workspaces', orca.host.call('workspace.list'))
-    const local = workspaces.filter((w) => w.project && (w.hostId === null || w.hostId === 'local'))
+    return workspaces.length ? workspaces : relayWorkspaces()
+  }
+
+  const checkouts = async (): Promise<Checkout[]> => {
+    const rows = await openWorkspaces()
+    // Host rows name a checkout only when it is this machine's own; every relay row was already
+    // mapped to a path this worker can open (a WSL share on Windows) by `relayWorkspaces`.
+    const local = rows.filter((w) => w.project && (w.hostId === null || w.hostId === 'local' || w.id.startsWith('relay:')))
     return Promise.all(local.map(async (w) => ({ project: w.project!, path: w.path, branch: w.branch, primary: await isMainCheckout(w.path) })))
   }
 
